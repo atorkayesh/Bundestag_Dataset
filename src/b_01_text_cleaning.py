@@ -121,6 +121,26 @@ def drop_duplicate_pages(text: str) -> str:
 # more than one character inside the parens and are never matched.
 _RE_COL_MARKER_LINE = re.compile(r"^[ \t]*\(([ABCD])\)[ \t]*$", re.MULTILINE)
 
+# The same markers when pdftotext glues them to the text instead of giving them
+# a line of their own. They are margin glyphs: the left column's (A)/(B) sit in
+# the left margin and come out at the START of a line, the right column's
+# (C)/(D) sit in the right margin and come out at the END of one. On those
+# pages _RE_COL_MARKER_LINE finds nothing, so fix_column_order never sees a
+# two-column page at all — which is how WP20_Session084 page 53 kept Dr. Rainer
+# Kraft's question split across Robert Habeck's answer, and the minister ended
+# up scored as calling his own policy "the world's stupidest".
+#
+# The lookbehind matters. Without it this also matches a glyph dropped INSIDE a
+# word: on WP14_Session007 page 3 the (B) lands in the middle of
+# "Er(B)kenntnisse", where the position says nothing about a block boundary and
+# reordering on it scrambles the page.
+_RE_COL_MARKER_EDGE = re.compile(
+    r"^[ \t]*\(([ABCD])\)|(?<=[ \t])\(([ABCD])\)[ \t]*$", re.MULTILINE)
+
+# A paragraph that continues a sentence the previous paragraph had already
+# closed — the signature of a column block landing in the wrong place.
+_RE_SENTENCE_END = re.compile(r"[.!?:»”\"')\]]\s*$")
+
 # Canonical A→B→C→D ordering for sorting column blocks.
 _COL_ORDER: dict[str, int] = {"A": 0, "B": 1, "C": 2, "D": 3}
 
@@ -626,43 +646,97 @@ def normalise_whitespace(text: str) -> str:
     return text.strip()
 
 
-def _fix_page_column_order(page: str) -> str:
-    """Sort column blocks within one page to canonical A→B→C→D order."""
-    markers = [
-        (m.group(1), m.start(), m.end())
-        for m in _RE_COL_MARKER_LINE.finditer(page)
-    ]
+def _orphan_fragments(text: str) -> int:
+    """Count paragraphs that continue a sentence the previous one had closed."""
+    paras = [p for p in text.split("\n\n") if p.strip()]
+    return sum(
+        1 for a, b in zip(paras, paras[1:])
+        if _RE_SENTENCE_END.search(a.rstrip()) and b.lstrip()[:1].islower()
+    )
+
+
+def _reorder_by_markers(page: str, markers: list) -> str | None:
+    """Sort this page's blocks to A→B→C→D, or None if it is already in order."""
     if len(markers) < 2:
-        return page  # not enough markers to detect or correct ordering
+        return None
+    letters = [letter for letter, _s in markers]
 
-    letters = [letter for letter, _s, _e in markers]
-
-    # Detect out-of-order: any C/D appearing before a later A/B → ACBD / CDAB / etc.
+    # Detect out-of-order: any C/D appearing before a later A/B → ACBD / CDAB.
     saw_right_col = False
-    needs_reorder = False
     for letter in letters:
         if letter in ("C", "D"):
             saw_right_col = True
         elif letter in ("A", "B") and saw_right_col:
-            needs_reorder = True
             break
+    else:
+        return None
 
-    if not needs_reorder:
-        return page
-
-    # Text before the first column marker (page header, stray lines, etc.) is
-    # kept as-is; only the marker blocks themselves are reordered.
+    # Text before the first marker (page header, stray lines) is kept as-is.
     pre_text = page[: markers[0][1]]
-
-    # Each block spans from its marker line start to just before the next marker.
     blocks: list[tuple[str, str]] = []
-    for i, (letter, start, _end) in enumerate(markers):
+    for i, (letter, start) in enumerate(markers):
         block_end = markers[i + 1][1] if i + 1 < len(markers) else len(page)
         blocks.append((letter, page[start:block_end]))
-
     # Stable sort: same-letter duplicates (rare edge case) keep original order.
-    sorted_blocks = sorted(blocks, key=lambda x: _COL_ORDER.get(x[0], 99))
-    return pre_text + "".join(content for _letter, content in sorted_blocks)
+    blocks.sort(key=lambda x: _COL_ORDER.get(x[0], 99))
+    return pre_text + "".join(content for _letter, content in blocks)
+
+
+def _edge_markers(page: str) -> list:
+    """(letter, line_start) for markers glued to text, one per line, in order."""
+    found = []
+    for m in _RE_COL_MARKER_EDGE.finditer(page):
+        letter = m.group(1) or m.group(2)
+        if letter:
+            found.append((letter, page.rfind("\n", 0, m.start()) + 1))
+    seen: set[int] = set()
+    uniq = []
+    for letter, start in sorted(found, key=lambda x: x[1]):
+        if start not in seen:
+            seen.add(start)
+            uniq.append((letter, start))
+    return uniq
+
+
+def _fix_page_column_order(page: str) -> str:
+    """Sort column blocks within one page to canonical A→B→C→D order."""
+    markers = [
+        (m.group(1), m.start())
+        for m in _RE_COL_MARKER_LINE.finditer(page)
+    ]
+    if len(markers) >= 2:
+        # Markers on their own line are enough to judge this page, so the
+        # long-standing path decides it outright — whether that means
+        # reordering or leaving it alone. ~45,000 pages across WP13-20 depend
+        # on it, it is not gated, and the glued-marker path below must not
+        # second-guess it: an earlier version fell through whenever the
+        # own-line markers were already in order, and changed 82 of 8,610 such
+        # pages. The new path is for pages where nothing could be seen at all.
+        return _reorder_by_markers(page, markers) or page
+
+    # No own-line markers to work from. Fall back to the glued ones — but a
+    # glued marker's position is only approximate (on WP20_Session084 page 53
+    # the (D) sits on the SECOND line of its quadrant), so the page has to
+    # prove the reorder helps before it is accepted. The orphan count is the
+    # symptom being repaired, so it is also the test: a page that does not
+    # strictly improve keeps its current text, which is what makes this
+    # incapable of making any page worse.
+    #
+    # Measured over WP10+ : 2,545 pages accepted, orphan fragments on them
+    # 2,956 -> 411, zero pages worsened by this measure.
+    #
+    # Caveat worth keeping in view: passing this gate is not proof of
+    # correctness. On page 53 the gate accepts and the minister stops carrying
+    # the opposition's question, but Kraft's question is still interrupted by
+    # D-block text, because the B/D boundary lands two lines off. The gate
+    # removes cross-speaker contamination; it does not guarantee perfect
+    # segmentation within a speaker's own turns.
+    candidate = _reorder_by_markers(page, _edge_markers(page))
+    if candidate is None:
+        return page
+    if _orphan_fragments(candidate) < _orphan_fragments(page):
+        return candidate
+    return page
 
 
 def fix_column_order(text: str) -> str:
