@@ -37,6 +37,26 @@ def main() -> int:
         print(f"ERROR: session list not found: {listing}")
         return 1
 
+    if not apply:
+        return _run(listing, apply)
+
+    # A second copy running concurrently would delete files the first has
+    # already scanned and clobber its log rewrite, and the two b_01 runs that
+    # follow would then race on the same outputs. It happened once; refuse.
+    lock = PRE / ".invalidate.lock"
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError:
+        print(f"ERROR: {lock} exists - another invalidation is running (or "
+              f"crashed). Check, then delete the lock to proceed.")
+        return 1
+    try:
+        return _run(listing, apply)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _run(listing: pathlib.Path, apply: bool) -> int:
     wanted = {ln.strip() for ln in listing.read_text(encoding="utf-8").splitlines()
               if ln.strip() and not ln.startswith("#")}
     print(f"{len(wanted):,} sessions listed in {listing.name}")
@@ -82,8 +102,12 @@ def main() -> int:
                 log.write_text("\n".join(keep) + ("\n" if keep else ""),
                                encoding="utf-8")
                 print(f"  backed up to {backup.name}, rewrote {logname}")
+            # missing_ok: two copies of this script running at once would
+            # otherwise crash here, the second one unlinking what the first
+            # already removed - and it would crash *after* rewriting the log,
+            # leaving the stages inconsistent.
             for p in present:
-                p.unlink()
+                p.unlink(missing_ok=True)
             print(f"  deleted {len(present):,} {suffix} file(s)")
 
     if apply:
